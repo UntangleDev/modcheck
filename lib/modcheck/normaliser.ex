@@ -34,6 +34,12 @@ defmodule Modcheck.Normaliser do
   @cooperative_prefixes MapSet.new(["08"])
   @natwest_ranges [{10_004, 16_715}, {500_000, 560_070}, {600_000, 608_028}]
 
+  @max_sort_code_digits 6
+  @max_account_number_digits 10
+  @max_sort_code_bytes 32
+  @max_account_number_bytes 64
+  @max_inspect_bytes 64
+
   @doc """
   Validates and normalises a sort code and account number into `{sort_code_6, account_number_8}`.
 
@@ -43,7 +49,10 @@ defmodule Modcheck.Normaliser do
       account number normalisation (6-, 7-, 9-, and 10-digit account numbers). When `false`,
       only exact 8-digit account numbers are accepted.
     * `:strip_formatting` - when `true` (default), strips ASCII spaces, tabs, and hyphens
-      before validation. When `false`, inputs must contain only ASCII digits `0-9`.
+      before validation (bounded to #{@max_sort_code_bytes} bytes for sort codes and
+      #{@max_account_number_bytes} bytes for account numbers). When `false`, inputs must
+      contain only ASCII digits `0-9` (bounded to #{@max_sort_code_digits} bytes for sort
+      codes and #{@max_account_number_digits} bytes for account numbers).
     * `:bank` - optional institution hint (`:natwest`, `:cooperative`,
       `:leeds_building_society`, `:santander`) for 9- and 10-digit nonstandard account
       numbers. When omitted, well-known sort-code prefixes and NatWest's `XX-XXXXXXXX`
@@ -64,18 +73,42 @@ defmodule Modcheck.Normaliser do
   end
 
   defp clean_sort_code(sc, strip?) when is_binary(sc) do
-    case strip_and_validate_digits(sc, strip?) do
-      {:ok, digits} when byte_size(digits) == 6 ->
-        {:ok, digits}
+    max_bytes = if strip?, do: @max_sort_code_bytes, else: @max_sort_code_digits
 
-      _ ->
+    cond do
+      byte_size(sc) > max_bytes ->
         {:error,
          Error.new(
            :invalid_sort_code,
-           "invalid sort code #{inspect(sc)}: must be exactly 6 ASCII digits",
+           "invalid sort code #{safe_inspect(sc)}: exceeds maximum input length of " <>
+             "#{max_bytes} bytes (must be exactly 6 ASCII digits)",
            field: :sort_code,
            value: sc
          )}
+
+      not strip? and byte_size(sc) != @max_sort_code_digits ->
+        {:error,
+         Error.new(
+           :invalid_sort_code,
+           "invalid sort code #{safe_inspect(sc)}: must be exactly 6 ASCII digits",
+           field: :sort_code,
+           value: sc
+         )}
+
+      true ->
+        case strip_and_validate_digits(sc, strip?, @max_sort_code_digits) do
+          {:ok, digits} when byte_size(digits) == @max_sort_code_digits ->
+            {:ok, digits}
+
+          _ ->
+            {:error,
+             Error.new(
+               :invalid_sort_code,
+               "invalid sort code #{safe_inspect(sc)}: must be exactly 6 ASCII digits",
+               field: :sort_code,
+               value: sc
+             )}
+        end
     end
   end
 
@@ -83,25 +116,48 @@ defmodule Modcheck.Normaliser do
     {:error,
      Error.new(
        :invalid_sort_code,
-       "invalid sort code #{inspect(sc)}: expected a string",
+       "invalid sort code #{safe_inspect(sc)}: expected a string",
        field: :sort_code,
        value: sc
      )}
   end
 
   defp clean_account_number(acct, strip?) when is_binary(acct) do
-    case strip_and_validate_digits(acct, strip?) do
-      {:ok, digits} when byte_size(digits) > 0 ->
-        {:ok, digits}
+    max_bytes = if strip?, do: @max_account_number_bytes, else: @max_account_number_digits
 
-      _ ->
-        {:error,
-         Error.new(
-           :invalid_account_number,
-           "invalid account number #{inspect(acct)}: must contain only ASCII digits",
-           field: :account_number,
-           value: acct
-         )}
+    if byte_size(acct) > max_bytes do
+      {:error,
+       Error.new(
+         :invalid_account_number,
+         "invalid account number #{safe_inspect(acct)}: exceeds maximum input length of " <>
+           "#{max_bytes} bytes (expected 6 to 10 digits)",
+         field: :account_number,
+         value: acct
+       )}
+    else
+      case strip_and_validate_digits(acct, strip?, @max_account_number_digits) do
+        {:ok, digits} when byte_size(digits) > 0 ->
+          {:ok, digits}
+
+        {:error, :too_many_digits} ->
+          {:error,
+           Error.new(
+             :invalid_account_number,
+             "invalid account number #{safe_inspect(acct)}: exceeds maximum of " <>
+               "#{@max_account_number_digits} digits (expected 6 to 10 digits)",
+             field: :account_number,
+             value: acct
+           )}
+
+        _ ->
+          {:error,
+           Error.new(
+             :invalid_account_number,
+             "invalid account number #{safe_inspect(acct)}: must contain only ASCII digits",
+             field: :account_number,
+             value: acct
+           )}
+      end
     end
   end
 
@@ -109,29 +165,45 @@ defmodule Modcheck.Normaliser do
     {:error,
      Error.new(
        :invalid_account_number,
-       "invalid account number #{inspect(acct)}: expected a string",
+       "invalid account number #{safe_inspect(acct)}: expected a string",
        field: :account_number,
        value: acct
      )}
   end
 
-  defp strip_and_validate_digits(binary, strip?) do
-    do_strip(binary, strip?, [])
+  defp strip_and_validate_digits(binary, strip?, max_digits) do
+    do_strip(binary, strip?, max_digits, [])
   end
 
-  defp do_strip(<<>>, _strip?, acc) do
+  defp do_strip(<<>>, _strip?, _remaining, acc) do
     {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
   end
 
-  defp do_strip(<<ch, rest::binary>>, strip?, acc) when ch in ?0..?9 do
-    do_strip(rest, strip?, [ch | acc])
+  defp do_strip(<<ch, rest::binary>>, strip?, remaining, acc)
+       when ch in ?0..?9 and remaining > 0 do
+    do_strip(rest, strip?, remaining - 1, [ch | acc])
   end
 
-  defp do_strip(<<ch, rest::binary>>, true, acc) when ch in [?\s, ?-, ?\t] do
-    do_strip(rest, true, acc)
+  defp do_strip(<<ch, _rest::binary>>, _strip?, 0, _acc) when ch in ?0..?9 do
+    {:error, :too_many_digits}
   end
 
-  defp do_strip(_binary, _strip?, _acc), do: :error
+  defp do_strip(<<ch, rest::binary>>, true, remaining, acc) when ch in [?\s, ?-, ?\t] do
+    do_strip(rest, true, remaining, acc)
+  end
+
+  defp do_strip(_binary, _strip?, _remaining, _acc), do: {:error, :invalid_char}
+
+  defp safe_inspect(value) when is_binary(value) and byte_size(value) > @max_inspect_bytes do
+    prefix = binary_part(value, 0, @max_inspect_bytes)
+
+    "#{inspect(prefix, printable_limit: @max_inspect_bytes, limit: 16)}... " <>
+      "(#{byte_size(value)} bytes)"
+  end
+
+  defp safe_inspect(value) do
+    inspect(value, printable_limit: @max_inspect_bytes, limit: 16)
+  end
 
   defp apply_length_rules(sc, acct, _raw_acct, _normalise?, _bank) when byte_size(acct) == 8 do
     {:ok, {sc, acct}}

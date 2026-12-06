@@ -110,4 +110,123 @@ defmodule Modcheck.NormaliserTest do
                Normaliser.normalise("089999", "12345678901")
     end
   end
+
+  describe "input size bounds" do
+    test "accepts valid sort codes and account numbers at exact supported boundaries" do
+      # Raw boundaries (strip_formatting: false): 6 bytes for sort code, 10 bytes for account
+      assert {:ok, {"089999", "12345678"}} =
+               Normaliser.normalise("089999", "12345678",
+                 strip_formatting: false,
+                 normalise: false
+               )
+
+      assert {:ok, {"600001", "23456789"}} =
+               Normaliser.normalise("600001", "0123456789",
+                 strip_formatting: false,
+                 normalise: true
+               )
+
+      assert {:ok, {"089999", "12345678"}} =
+               Normaliser.normalise("089999", "1234567890",
+                 strip_formatting: false,
+                 normalise: true
+               )
+
+      # Formatted boundaries (strip_formatting: true): 32 bytes sort code, 64 bytes account
+      sc_32 = String.duplicate(" ", 12) <> "08-99-99" <> String.duplicate("\t", 12)
+      assert byte_size(sc_32) == 32
+
+      acct8_64 = String.duplicate(" ", 28) <> "12345678" <> String.duplicate("-", 28)
+      assert byte_size(acct8_64) == 64
+
+      acct10_64 = String.duplicate(" ", 27) <> "01-23456789" <> String.duplicate(" ", 26)
+      assert byte_size(acct10_64) == 64
+
+      assert {:ok, {"089999", "12345678"}} = Normaliser.normalise(sc_32, acct8_64)
+      assert {:ok, {"600001", "23456789"}} = Normaliser.normalise("600001", acct10_64)
+
+      # All nonstandard length variants (6, 7, 9, 10) still work up to the 64-byte cap
+      acct6_64 = String.duplicate(" ", 58) <> "123456"
+      acct7_64 = String.duplicate(" ", 57) <> "1234567"
+      acct9_64 = String.duplicate(" ", 55) <> "123456789"
+      assert {:ok, {"089999", "00123456"}} = Normaliser.normalise("089999", acct6_64)
+      assert {:ok, {"089999", "01234567"}} = Normaliser.normalise("089999", acct7_64)
+      assert {:ok, {"090121", "23456789"}} = Normaliser.normalise("090126", acct9_64)
+    end
+
+    test "rejects sort codes exceeding raw, formatted, and digit limits" do
+      assert {:error, %Error{reason: :invalid_sort_code, field: :sort_code}} =
+               Normaliser.normalise("08999", "12345678", strip_formatting: false)
+
+      assert {:error, %Error{reason: :invalid_sort_code, field: :sort_code}} =
+               Normaliser.normalise("0899990", "12345678", strip_formatting: false)
+
+      sc_33 = String.duplicate(" ", 27) <> "089999"
+      assert byte_size(sc_33) == 33
+
+      assert {:error, %Error{reason: :invalid_sort_code, field: :sort_code, value: ^sc_33}} =
+               Normaliser.normalise(sc_33, "12345678")
+
+      # 7 digits within 32-byte cap stops early on extra digit
+      assert {:error, %Error{reason: :invalid_sort_code, field: :sort_code}} =
+               Normaliser.normalise("08-99-99-1", "12345678")
+    end
+
+    test "rejects account numbers exceeding raw, formatted, and digit limits" do
+      assert {:error, %Error{reason: :invalid_account_number, field: :account_number}} =
+               Normaliser.normalise("089999", "12345678901", strip_formatting: false)
+
+      acct_65 = String.duplicate(" ", 57) <> "12345678"
+      assert byte_size(acct_65) == 65
+
+      assert {:error,
+              %Error{reason: :invalid_account_number, field: :account_number, value: ^acct_65}} =
+               Normaliser.normalise("089999", acct_65)
+
+      # 11 digits within 64-byte cap returns clear length error
+      assert {:error, %Error{reason: :invalid_account_number, field: :account_number, message: m}} =
+               Normaliser.normalise("089999", "12-34-56-78-90-1")
+
+      assert m =~ "exceeds maximum of 10 digits"
+    end
+
+    test "bounds CPU reductions and error message size for megabyte invalid inputs" do
+      huge_digits = String.duplicate("1", 1_000_000)
+      huge_spaces_sc = String.duplicate(" ", 1_000_000) <> "089999"
+      huge_hyphens_acct = String.duplicate("-", 1_000_000) <> "12345678"
+      huge_list = List.duplicate(1, 100_000)
+
+      # Warm up Inspect protocol once before counting reductions
+      _ = Normaliser.normalise(String.duplicate("1", 100), "12345678")
+
+      {:reductions, r_before} = Process.info(self(), :reductions)
+
+      assert {:error, %Error{reason: :invalid_sort_code, message: msg1}} =
+               Normaliser.normalise(huge_digits, "12345678")
+
+      assert {:error, %Error{reason: :invalid_sort_code, message: msg2}} =
+               Normaliser.normalise(huge_spaces_sc, "12345678")
+
+      assert {:error, %Error{reason: :invalid_account_number, message: msg3}} =
+               Normaliser.normalise("089999", huge_digits)
+
+      assert {:error, %Error{reason: :invalid_account_number, message: msg4}} =
+               Normaliser.normalise("089999", huge_hyphens_acct)
+
+      assert {:error, %Error{reason: :invalid_sort_code, message: msg5}} =
+               Normaliser.normalise(huge_list, "12345678")
+
+      {:reductions, r_after} = Process.info(self(), :reductions)
+
+      # O(N) scanning of 1 MB inputs would consume millions of reductions; O(1) stays tiny.
+      assert r_after - r_before < 50_000
+
+      for msg <- [msg1, msg2, msg3, msg4, msg5] do
+        assert byte_size(msg) < 256
+      end
+
+      assert msg1 =~ "1000000 bytes"
+      assert msg3 =~ "1000000 bytes"
+    end
+  end
 end
