@@ -24,3 +24,6 @@ modcheck-*.tar
 
 # Temporary Dialyzer PLTs
 /priv/plts/
+
+# ExUnit tmp_dir test artifacts
+/tmp/
