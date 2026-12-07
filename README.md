@@ -1,5 +1,10 @@
 # Modcheck
 
+[![Hex.pm](https://img.shields.io/hexpm/v/modcheck.svg)](https://hex.pm/packages/modcheck)
+[![Hex Docs](https://img.shields.io/badge/hex-docs-lightgreen.svg)](https://hexdocs.pm/modcheck/)
+[![Total Downloads](https://img.shields.io/hexpm/dt/modcheck.svg)](https://hex.pm/packages/modcheck)
+[![License](https://img.shields.io/hexpm/l/modcheck.svg)](https://github.com/untangledev/modcheck/blob/main/LICENSE)
+
 Production-grade UK bank account modulus checking in Elixir, implementing the
 official [Vocalink (Pay.UK) UK Modulus Checking Specification](https://www.vocalink.com/tools/modulus-checking/)
 (**v9.20**, 4 November 2026).
